@@ -150,23 +150,73 @@ class TestSearchExecutor(unittest.TestCase):
         self.assertTrue(r2.cache_hit)
         self.assertIn("LOT-ACN-2026A", [h.lot_id for h in r2.hits])
 
-        # 提交增量新批次后激活世代变为 GEN-0002，缓存必须失效重算并纳入新批次
-        delta_path = Path(__file__).resolve().parents[1] / "sample_data" / "delta_lot_changes.json"
-        seg2 = self.delta_builder.build_segment(self.ingestor.ingest_file(delta_path).accepted)
-        self.committer.commit_delta(seg2, expected_lock_version=1)
+        # 提交仅含单个问题批次的增量段（无同包健康批次），激活世代变为 GEN-0002
+        single_lot_delta = self.delta_builder.build_segment(
+            self.ingestor.ingest_records(
+                [
+                    {
+                        "lot_id": "LOT-ACN-2026B",
+                        "reagent_code": "RG-ACN-HPLC",
+                        "cas_no": "75-05-8",
+                        "reagent_name": "乙腈 单包问题批次",
+                        "grade": "LCMS",
+                        "purity_pct": 99.99,
+                        "storage_temp_c": 18.0,
+                        "hazard_level": 3,
+                        "pack_volume_ml": 4000.0,
+                        "polarity_index": 5.8,
+                        "supplier": "默克试剂",
+                        "supplier_tier": 3,
+                        "application_tags": ["流动相"],
+                        "valid_from": "2026-06-01T00:00:00Z",
+                        "valid_until": "2027-06-01T00:00:00Z",
+                    }
+                ]
+            ).accepted
+        )
+        self.committer.commit_delta(single_lot_delta, expected_lock_version=1)
 
         r3 = self.searcher.execute_query(req)
         self.assertFalse(r3.cache_hit)
         self.assertEqual(r3.generation_id, "GEN-0002")
         self.assertIn("LOT-ACN-2026B", [h.lot_id for h in r3.hits])
 
-        # 紧急撤单 LOT-ACN-2026B 后缓存失效，重新检索不得再出现已撤单批次
+        # 紧急撤单 LOT-ACN-2026B 后缓存失效，祖先链存在合格洁净世代 GEN-0001，自动回滚
         rev = self.revoker.revoke_lots(lot_ids=["LOT-ACN-2026B"], reason="紫外吸收超标")
         self.switcher.execute_rollback_plan(rev.rollback_plan)
         r4 = self.searcher.execute_query(req)
         self.assertFalse(r4.cache_hit)
         self.assertEqual(r4.generation_id, "GEN-0001")
         self.assertNotIn("LOT-ACN-2026B", [h.lot_id for h in r4.hits])
+
+    def test_co_package_healthy_lots_stay_recallable_under_tombstone_trap_57(self) -> None:
+        """TRAP-57：整包回退会抹掉同包健康批次时，规划器选择墓碑原地屏蔽而非回滚，健康批次仍可召回。"""
+        delta_path = Path(__file__).resolve().parents[1] / "sample_data" / "delta_lot_changes.json"
+        seg2 = self.delta_builder.build_segment(self.ingestor.ingest_file(delta_path).accepted)
+        self.committer.commit_delta(seg2, expected_lock_version=1)
+
+        rev = self.revoker.revoke_lots(lot_ids=["LOT-ACN-2026B"], reason="同包保护验证")
+        plan = rev.rollback_plan
+        # GEN-0001 虽是干净祖先，但会牺牲同包 3 个健康批次，故无合格祖先目标
+        self.assertEqual(plan.clean_candidates, ("GEN-0001",))
+        self.assertEqual(plan.qualified_candidates, ())
+        self.assertIn("LOT-MGSO4-2026B", plan.co_package_healthy_lot_ids)
+        self.assertIn("LOT-ACETONE-2026B", plan.co_package_healthy_lot_ids)
+        self.assertIn("LOT-CHCL3-2026B", plan.co_package_healthy_lot_ids)
+
+        receipt = self.switcher.execute_rollback_plan(plan)
+        self.assertFalse(receipt.switched)
+        self.assertEqual(receipt.active_generation_id, "GEN-0002")
+
+        # 问题批次被墓碑屏蔽，同包健康批次依旧在线可召回
+        resp = self.searcher.execute_query(
+            SearchRequest(query="硫酸镁 干燥剂 7487-88-9", top_k=5, use_cache=False)
+        )
+        self.assertIn("LOT-MGSO4-2026B", [h.lot_id for h in resp.hits])
+        bad = self.searcher.execute_query(
+            SearchRequest(query="乙腈 75-05-8", top_k=5, use_cache=False)
+        )
+        self.assertNotIn("LOT-ACN-2026B", [h.lot_id for h in bad.hits])
 
     def test_expired_window_returns_explicit_empty_code(self) -> None:
         resp = self.searcher.execute_query(

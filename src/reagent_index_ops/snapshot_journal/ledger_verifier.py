@@ -1,4 +1,4 @@
-"""链式哈希台账校验与五维世代一致性核对证明引擎。"""
+"""链式哈希台账校验与七维世代一致性核对证明引擎。"""
 
 from __future__ import annotations
 
@@ -59,14 +59,89 @@ def verify_lock_monotonicity(entries: list[dict[str, Any]], current_lock_version
     return True, f"锁版本单调演进正常（0 -> {current_lock_version}）"
 
 
+def verify_online_journal_reconciliation(
+    entries: list[dict[str, Any]],
+    state: IndexStateRecord,
+) -> tuple[bool, str]:
+    """对账线上激活世代/锁版本与链式台账最后一条切换类事件是否一致（TRAP-58）。
+
+    防止数据库运行态被旁路改写后台账无法察觉：线上指针、锁版本必须能由台账最后一次
+    SWITCH/ROLLBACK/COMMIT 事件解释。
+    """
+    if not entries:
+        if state.active_generation_id is None and state.lock_version == 0:
+            return True, "空台账与空初始运行态对账一致"
+        return False, "台账为空但运行态已存在激活世代或非零锁版本"
+
+    last = entries[-1]
+    recorded_lock = int(last["lock_version"])
+    if recorded_lock != state.lock_version:
+        return (
+            False,
+            f"台账末条锁版本 {recorded_lock} 与线上 lock_version={state.lock_version} 不一致",
+        )
+
+    switch_events = [
+        entry
+        for entry in entries
+        if str(entry["event_type"]) in ("SWITCH", "ROLLBACK", "COMMIT")
+    ]
+    if not switch_events:
+        return True, f"无切换类事件，线上世代 {state.active_generation_id} 未被台账外改写"
+
+    last_switch = switch_events[-1]
+    recorded_generation = last_switch["generation_id"]
+    if recorded_generation != state.active_generation_id:
+        return (
+            False,
+            f"台账末条切换事件世代 {recorded_generation} 与线上激活世代 "
+            f"{state.active_generation_id} 不一致，疑似旁路改写",
+        )
+    return (
+        True,
+        f"线上激活世代 {state.active_generation_id}、锁版本 {state.lock_version} 与台账末条事件对账一致",
+    )
+
+
+def verify_rollback_ancestry_reconciliation(
+    state: IndexStateRecord,
+    generations: list[dict[str, Any]] | None,
+) -> tuple[bool, str]:
+    """核验当前线上激活世代的祖先链完整可追溯，且不存在断裂/成环（TRAP-56/58）。"""
+    if state.active_generation_id is None:
+        return True, "无激活世代，祖先链对账跳过"
+    if not generations:
+        return False, f"激活世代 {state.active_generation_id} 存在但世代表为空"
+
+    by_id = {str(gen["generation_id"]): gen for gen in generations}
+    if state.active_generation_id not in by_id:
+        return False, f"线上激活世代 {state.active_generation_id} 在世代表中缺失"
+
+    cursor: str | None = state.active_generation_id
+    depth = 0
+    seen: set[str] = set()
+    while cursor is not None:
+        if cursor in seen:
+            return False, f"世代祖先链在 {cursor} 处成环，链路不可信"
+        seen.add(cursor)
+        gen = by_id.get(cursor)
+        if gen is None:
+            return False, f"祖先链在 {cursor} 处断裂，父世代快照缺失"
+        parent = gen.get("parent_generation_id")
+        cursor = str(parent) if parent else None
+        depth += 1
+    return True, f"线上世代 {state.active_generation_id} 祖先链深度 {depth} 完整可追溯"
+
+
 def build_consistency_proof(
     state: IndexStateRecord,
     active_generation: dict[str, Any] | None,
     active_tombstones: list[dict[str, Any]],
     cache_counts: tuple[int, int],
     journal_entries: list[dict[str, Any]],
+    generations: list[dict[str, Any]] | None = None,
 ) -> ConsistencyProof:
-    """对索引运行态执行五维交叉一致性核对并生成确定性证明摘要。"""
+    """对索引运行态执行多维交叉一致性核对并生成确定性证明摘要。"""
     checks: list[ConsistencyCheckItem] = []
 
     # 1. 激活世代指针与快照摘要核对
@@ -165,6 +240,30 @@ def build_consistency_proof(
             expected=f"<= {state.lock_version}",
             actual=f"state={state.lock_version}",
             detail=lock_detail,
+        )
+    )
+
+    # 6. 线上运行态与链式台账对账（TRAP-58）
+    reconcile_ok, reconcile_detail = verify_online_journal_reconciliation(journal_entries, state)
+    checks.append(
+        ConsistencyCheckItem(
+            dimension="online_journal_reconciliation",
+            passed=reconcile_ok,
+            expected=f"gen={state.active_generation_id},lock={state.lock_version}",
+            actual=f"gen={state.active_generation_id},lock={state.lock_version}",
+            detail=reconcile_detail,
+        )
+    )
+
+    # 7. 线上激活世代祖先链可追溯对账（TRAP-56/58）
+    ancestry_ok, ancestry_detail = verify_rollback_ancestry_reconciliation(state, generations)
+    checks.append(
+        ConsistencyCheckItem(
+            dimension="rollback_ancestry_chain",
+            passed=ancestry_ok,
+            expected="TRACEABLE_CHAIN",
+            actual="TRACEABLE_CHAIN" if ancestry_ok else "BROKEN_CHAIN",
+            detail=ancestry_detail,
         )
     )
 

@@ -32,7 +32,12 @@ class TestEndToEndIntegration(unittest.TestCase):
         self.assertTrue(result["search_before_recall"]["second_cache_hit"])
         self.assertIn("LOT-ACN-2026B", result["search_before_recall"]["top_lots"])
 
-        self.assertEqual(result["search_after_rollback"]["generation_id"], "GEN-0001")
+        # 增量段为含 4 个批次的整包：回滚至 GEN-0001 会牺牲 3 个同包健康批次，
+        # 规划器改为墓碑原地屏蔽，激活世代保持 GEN-0002，问题批次被实时过滤、健康批次仍可召回
+        self.assertEqual(result["rollback_strategy"], "NO_QUALIFIED_ANCESTOR_TOMBSTONE")
+        self.assertEqual(result["active_generation_after_recall"], "GEN-0002")
+        self.assertIn("LOT-MGSO4-2026B", result["co_package_healthy_lot_ids"])
+        self.assertEqual(result["search_after_rollback"]["generation_id"], "GEN-0002")
         self.assertFalse(result["search_after_rollback"]["cache_hit"])
         self.assertNotIn("LOT-ACN-2026B", result["search_after_rollback"]["top_lots"])
         self.assertTrue(result["consistency_proof"]["consistent"])
@@ -108,7 +113,7 @@ class TestEndToEndIntegration(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(s_batch["results"][0]["hits"], s_single["hits"])
 
-            # 紧急撤单并自动回滚
+            # 紧急撤单：整包含同包健康批次，规划器选择墓碑原地屏蔽，激活世代保持 GEN-0002
             code, rev = dispatch_request(
                 "POST",
                 "/api/revoke",
@@ -118,9 +123,14 @@ class TestEndToEndIntegration(unittest.TestCase):
                 runtime,
             )
             self.assertEqual(code, 200)
-            self.assertEqual(rev["switch_receipt"]["active_generation_id"], "GEN-0001")
+            self.assertEqual(rev["switch_receipt"]["active_generation_id"], "GEN-0002")
+            self.assertFalse(rev["switch_receipt"]["switched"])
+            self.assertEqual(
+                rev["revocation"]["rollback_plan"]["strategy"],
+                "NO_QUALIFIED_ANCESTOR_TOMBSTONE",
+            )
 
-            # 手动切换至 GEN-0002 再回滚回 GEN-0001
+            # 手动回滚至祖先 GEN-0001（在祖先链上，允许）
             code, rb = dispatch_request(
                 "POST",
                 "/api/rollback",
@@ -129,6 +139,16 @@ class TestEndToEndIntegration(unittest.TestCase):
             )
             self.assertEqual(code, 200)
             self.assertTrue(rb["consistency_proof"]["consistent"])
+
+            # 回滚到旁支/不存在世代必须被祖先链硬约束拦截
+            code, rb_guard = dispatch_request(
+                "POST",
+                "/api/rollback",
+                json.dumps({"target_generation_id": "GEN-0002", "reason": "尝试切回含撤单批次世代"}).encode("utf-8"),
+                runtime,
+            )
+            self.assertEqual(code, 400)
+            self.assertIn("祖先链", rb_guard["message"])
 
             code, gens = dispatch_request("GET", "/api/generations", None, runtime)
             self.assertEqual(code, 200)

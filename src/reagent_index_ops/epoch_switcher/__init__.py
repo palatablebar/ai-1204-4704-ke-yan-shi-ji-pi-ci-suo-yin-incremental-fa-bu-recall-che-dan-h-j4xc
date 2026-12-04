@@ -8,10 +8,12 @@ from .contracts import (
     EpochVerificationReport,
 )
 from .service import EpochSwitcherService
+from .switch_controller import RollbackAncestryError
 
 __all__ = [
     "ActiveEpochDescriptor",
     "EpochSwitchReceipt",
     "EpochSwitcherService",
     "EpochVerificationReport",
+    "RollbackAncestryError",
 ]

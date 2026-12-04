@@ -280,6 +280,29 @@ class IndexCatalog:
                 "created_at": row["created_at"],
             }
 
+    def get_segment_payload(self, segment_id: str) -> dict[str, Any] | None:
+        """按增量段编号读取落盘的倒排段载荷（用于同包批次识别）。"""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT segment_id, generation_id, lot_count, term_count,
+                       segment_digest, payload_json, created_at
+                FROM delta_segments WHERE segment_id = ?
+                """,
+                (segment_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "segment_id": row["segment_id"],
+                "generation_id": row["generation_id"],
+                "lot_count": int(row["lot_count"]),
+                "term_count": int(row["term_count"]),
+                "segment_digest": row["segment_digest"],
+                "documents": json.loads(row["payload_json"]).get("documents", {}),
+                "created_at": row["created_at"],
+            }
+
     def list_generations(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(

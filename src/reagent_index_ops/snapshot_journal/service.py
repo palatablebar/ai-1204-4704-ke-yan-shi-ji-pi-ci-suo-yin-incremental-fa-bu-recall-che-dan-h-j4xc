@@ -66,6 +66,17 @@ class SnapshotJournalService:
                 "new_tombstone_digest": result.new_tombstone_digest[:16],
                 "recommended_strategy": result.rollback_plan.strategy.value,
                 "recommended_generation_id": result.rollback_plan.recommended_generation_id,
+                "ancestor_chain_generation_ids": list(
+                    result.rollback_plan.ancestor_chain_generation_ids
+                ),
+                "qualified_candidates": list(result.rollback_plan.qualified_candidates),
+                "co_package_healthy_lot_ids": list(
+                    result.rollback_plan.co_package_healthy_lot_ids
+                ),
+                "excluded_side_branch_generation_ids": list(
+                    result.rollback_plan.excluded_side_branch_generation_ids
+                ),
+                "decision_basis": result.rollback_plan.decision_basis.value,
             },
         )
         return self._to_entry(raw)
@@ -119,16 +130,18 @@ class SnapshotJournalService:
         return tuple(self._to_entry(row) for row in rows)
 
     def verify_consistency(self) -> ConsistencyProof:
-        """执行五维一致性核对并出具可审计证明。"""
+        """执行多维一致性核对并出具可审计证明。"""
         state = self.catalog.get_state()
         active_gen = self.catalog.get_active_generation()
         tombstones = self.catalog.list_active_tombstones()
         cache_counts = self.catalog.count_cache_entries()
         entries = self.catalog.list_journal_entries(limit=10000)
+        generations = self.catalog.list_generations()
         return build_consistency_proof(
             state=state,
             active_generation=active_gen,
             active_tombstones=tombstones,
             cache_counts=cache_counts,
             journal_entries=entries,
+            generations=generations,
         )

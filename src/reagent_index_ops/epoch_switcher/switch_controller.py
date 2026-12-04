@@ -1,4 +1,4 @@
-"""线上世代完整性校验、缓存指纹派生与切换控制引擎（TRAP-54）。"""
+"""线上世代完整性校验、缓存指纹派生与切换控制引擎（TRAP-54/56）。"""
 
 from __future__ import annotations
 
@@ -7,6 +7,18 @@ from typing import Any
 from reagent_index_ops.core.index_catalog import IndexStateRecord, canonical_digest
 
 from .contracts import ActiveEpochDescriptor, EpochVerificationReport
+
+
+class RollbackAncestryError(ValueError):
+    """回滚目标不在当前生效世代的祖先链上（疑似旁支），拒绝切流（TRAP-56）。"""
+
+    def __init__(self, target_generation_id: str, active_generation_id: str | None) -> None:
+        self.target_generation_id = target_generation_id
+        self.active_generation_id = active_generation_id
+        super().__init__(
+            f"回滚目标世代 {target_generation_id} 不在当前生效世代 "
+            f"{active_generation_id} 的祖先链上，禁止切换到旁支世代"
+        )
 
 
 def derive_cache_fingerprint(
@@ -22,6 +34,31 @@ def derive_cache_fingerprint(
             "policy_digest": policy_digest,
         }
     )[:24]
+
+
+def is_generation_ancestor(
+    generations: list[dict[str, Any]],
+    active_generation_id: str | None,
+    target_generation_id: str,
+) -> bool:
+    """判断目标世代是否位于当前生效世代的 parent_generation_id 祖先链（含自身）上。"""
+    if not active_generation_id:
+        return False
+    by_id = {str(gen["generation_id"]): gen for gen in generations}
+    cursor: str | None = active_generation_id
+    visited: set[str] = set()
+    while cursor is not None:
+        if cursor in visited:
+            return False
+        visited.add(cursor)
+        if cursor == target_generation_id:
+            return True
+        gen = by_id.get(cursor)
+        if gen is None:
+            return False
+        parent = gen.get("parent_generation_id")
+        cursor = str(parent) if parent else None
+    return False
 
 
 def verify_generation_integrity(
@@ -48,14 +85,15 @@ def verify_generation_integrity(
 
     docs: dict[str, Any] = snapshot.get("documents", {})
     contaminated = tuple(sorted(lid for lid in active_tombstone_lots if lid in docs))
-    safe = digest_valid and len(docs) >= 0
+    # 快照摘要必须有效；含已撤单批次的世代不视为洁净可承载（须由回滚规划器显式选择并依赖实时墓碑过滤）
+    safe = digest_valid and not contaminated
 
     if not digest_valid:
         msg = f"世代 {target_generation_id} 快照校验和不匹配，拒绝切流"
     elif contaminated:
         msg = (
-            f"世代 {target_generation_id} 快照完整，包含 {len(contaminated)} 个已撤单批次，"
-            "切流后将由实时墓碑过滤屏蔽"
+            f"世代 {target_generation_id} 快照完整，但包含 {len(contaminated)} 个已撤单批次，"
+            "不作为洁净回滚目标；若强行切流仅能依赖实时墓碑过滤屏蔽"
         )
     else:
         msg = f"世代 {target_generation_id} 快照完整且无撤单批次污染，可安全承载查询"

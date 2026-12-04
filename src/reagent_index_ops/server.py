@@ -17,7 +17,7 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "服务与 SQLite WAL 索引目录健康检查"},
     {"method": "GET", "path": "/routes", "summary": "列出全部已注册 API 路由"},
     {"method": "GET", "path": "/api/generations", "summary": "查询全部索引世代清单与当前激活世代"},
-    {"method": "GET", "path": "/api/journal", "summary": "查询链式哈希台账与五维一致性证明"},
+    {"method": "GET", "path": "/api/journal", "summary": "查询链式哈希台账与七维一致性证明"},
     {"method": "POST", "path": "/api/commit", "summary": "提交试剂批次增量变更并创建新索引世代"},
     {"method": "POST", "path": "/api/revoke", "summary": "写入紧急召回撤单墓碑并计算回滚方案"},
     {"method": "POST", "path": "/api/rollback", "summary": "将激活索引世代原子回滚或切换至指定目标世代"},

@@ -40,9 +40,28 @@ class TestSnapshotJournal(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_hash_chain_links_commit_revoke_rollback_and_verify(self) -> None:
-        sample_dir = Path(__file__).resolve().parents[1] / "sample_data"
+        # 仅含单个问题批次的增量段，祖先链存在合格洁净世代，触发真实 ROLLBACK 切换
+        single_lot_records = [
+            {
+                "lot_id": "LOT-ACN-2026B",
+                "reagent_code": "RG-ACN-HPLC",
+                "cas_no": "75-05-8",
+                "reagent_name": "乙腈 单包问题批次",
+                "grade": "LCMS",
+                "purity_pct": 99.99,
+                "storage_temp_c": 18.0,
+                "hazard_level": 3,
+                "pack_volume_ml": 4000.0,
+                "polarity_index": 5.8,
+                "supplier": "默克试剂",
+                "supplier_tier": 3,
+                "application_tags": ["流动相"],
+                "valid_from": "2026-06-01T00:00:00Z",
+                "valid_until": "2027-06-01T00:00:00Z",
+            }
+        ]
         delta_seg = self.delta_builder.build_segment(
-            self.ingestor.ingest_file(sample_dir / "delta_lot_changes.json").accepted
+            self.ingestor.ingest_records(single_lot_records).accepted
         )
         r2 = self.committer.commit_delta(delta_seg, expected_lock_version=1)
         e2 = self.journal.record_commit(r2)
@@ -63,12 +82,15 @@ class TestSnapshotJournal(unittest.TestCase):
         self.assertEqual(e4.prev_hash, e3.entry_hash)
         self.assertEqual(e5.prev_hash, e4.entry_hash)
 
-    def test_consistency_proof_passes_all_five_dimensions(self) -> None:
+    def test_consistency_proof_passes_all_seven_dimensions(self) -> None:
         proof = self.journal.verify_consistency()
         self.assertTrue(proof.consistent)
-        self.assertEqual(len(proof.checks), 5)
+        self.assertEqual(len(proof.checks), 7)
         self.assertTrue(all(check.passed for check in proof.checks))
         self.assertEqual(proof.active_generation_id, "GEN-0001")
+        dimensions = {check.dimension for check in proof.checks}
+        self.assertIn("online_journal_reconciliation", dimensions)
+        self.assertIn("rollback_ancestry_chain", dimensions)
 
     def test_tampered_journal_entry_breaks_consistency_proof(self) -> None:
         self.catalog._conn.execute(
@@ -101,6 +123,28 @@ class TestSnapshotJournal(unittest.TestCase):
         self.assertFalse(proof.consistent)
         tomb_check = next(c for c in proof.checks if c.dimension == "tombstone_digest")
         self.assertFalse(tomb_check.passed)
+
+    def test_out_of_band_active_pointer_breaks_reconciliation_trap_59(self) -> None:
+        """TRAP-59：旁路改写线上激活世代指针且无台账事件时，对账维度与祖先链维度同时失败。"""
+        self.catalog._conn.execute(
+            "UPDATE index_state SET active_generation_id = 'GEN-OUT-OF-BAND' WHERE state_id = 1"
+        )
+        proof = self.journal.verify_consistency()
+        self.assertFalse(proof.consistent)
+        recon = next(c for c in proof.checks if c.dimension == "online_journal_reconciliation")
+        ancestry = next(c for c in proof.checks if c.dimension == "rollback_ancestry_chain")
+        self.assertFalse(recon.passed)
+        self.assertFalse(ancestry.passed)
+
+    def test_broken_parent_link_breaks_ancestry_chain_trap_56(self) -> None:
+        """TRAP-56/59：世代 parent_generation_id 指向缺失父世代时，祖先链可追溯性核验失败。"""
+        self.catalog._conn.execute(
+            "UPDATE index_generations SET parent_generation_id = 'GEN-MISSING' WHERE generation_id = 'GEN-0001'"
+        )
+        proof = self.journal.verify_consistency()
+        ancestry = next(c for c in proof.checks if c.dimension == "rollback_ancestry_chain")
+        self.assertFalse(ancestry.passed)
+        self.assertFalse(proof.consistent)
 
     def test_record_rejected_commit_preserves_monotonic_lock_version(self) -> None:
         sample_dir = Path(__file__).resolve().parents[1] / "sample_data"

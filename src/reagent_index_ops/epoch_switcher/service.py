@@ -12,14 +12,32 @@ from .contracts import (
     EpochVerificationReport,
 )
 from .switch_controller import (
+    RollbackAncestryError,
     build_epoch_descriptor,
     derive_cache_fingerprint,
+    is_generation_ancestor,
     verify_generation_integrity,
+)
+
+# 需要真实执行世代切换的回滚策略
+_ROLLBACK_SWITCH_STRATEGIES = frozenset(
+    {
+        RollbackStrategy.ROLLBACK_TO_CLEAN_GENERATION,
+        RollbackStrategy.NO_QUALIFIED_ANCESTOR_ROLLBACK,
+    }
+)
+# 仅原地刷新墓碑与缓存、不切流的策略
+_IN_PLACE_STRATEGIES = frozenset(
+    {
+        RollbackStrategy.TOMBSTONE_FILTER_IN_PLACE,
+        RollbackStrategy.NO_QUALIFIED_ANCESTOR_TOMBSTONE,
+        RollbackStrategy.NO_ACTIVE_GENERATION,
+    }
 )
 
 
 class EpochSwitcherService:
-    """负责线上索引世代原子切换、召回回滚恢复及陈旧查询缓存作废（TRAP-54）。"""
+    """负责线上索引世代原子切换、召回回滚恢复及陈旧查询缓存作废（TRAP-54/56）。"""
 
     def __init__(self, catalog: IndexCatalog) -> None:
         self.catalog = catalog
@@ -37,19 +55,44 @@ class EpochSwitcherService:
         tombstone_lots = {str(r["lot_id"]) for r in self.catalog.list_active_tombstones()}
         return verify_generation_integrity(gen, target_generation_id, tombstone_lots)
 
+    def _assert_rollback_ancestry(self, target_generation_id: str) -> None:
+        """回滚模式硬约束：目标世代必须位于当前生效世代的祖先链上，拒绝旁支（TRAP-56）。"""
+        state = self.catalog.get_state()
+        generations = self.catalog.list_generations()
+        if not is_generation_ancestor(
+            generations=generations,
+            active_generation_id=state.active_generation_id,
+            target_generation_id=target_generation_id,
+        ):
+            raise RollbackAncestryError(target_generation_id, state.active_generation_id)
+
     def switch_to_generation(
         self,
         target_generation_id: str,
         reason: str = "常规索引世代切换",
         mode: str = "SWITCH",
         expected_lock_version: int | None = None,
+        enforce_ancestor_guard: bool | None = None,
     ) -> EpochSwitchReceipt:
-        """执行目标世代完整性校验后原子切流，并主动清理所有失效查询缓存（TRAP-54）。"""
+        """执行目标世代完整性校验后原子切流，并主动清理所有失效查询缓存（TRAP-54）。
+
+        ``mode=ROLLBACK`` 时默认启用祖先链硬约束，确保回滚目标只能落在当前生效世代的祖先链上，
+        严禁切到历史世代图中的旁支；常规前向切换（SWITCH/PROMOTE）不施加该约束。
+        """
         report = self.verify_target(target_generation_id)
         if not report.exists:
             raise KeyError(report.message)
         if not report.digest_valid:
             raise ValueError(report.message)
+
+        norm_mode = mode.strip().upper()
+        apply_guard = (
+            enforce_ancestor_guard
+            if enforce_ancestor_guard is not None
+            else norm_mode == "ROLLBACK"
+        )
+        if apply_guard:
+            self._assert_rollback_ancestry(target_generation_id)
 
         before_state = self.catalog.get_state()
         prev_fp = derive_cache_fingerprint(
@@ -71,7 +114,7 @@ class EpochSwitcherService:
 
         return EpochSwitchReceipt(
             switched=True,
-            mode=mode,
+            mode=norm_mode,
             previous_generation_id=previous_gen,
             active_generation_id=target_generation_id,
             lock_version=new_lock,
@@ -101,7 +144,11 @@ class EpochSwitcherService:
         plan: RollbackTargetPlan,
         reason: str = "紧急召回触发自动回滚",
     ) -> EpochSwitchReceipt:
-        """按照 M4 撤单规划器计算出的回滚目标执行原子回滚或原地刷新缓存（TRAP-54）。"""
+        """按照 M4 撤单规划器计算出的回滚目标执行原子回滚或原地刷新缓存（TRAP-54/56/57）。
+
+        仅当策略显式要求切换且目标不同于当前生效世代时才切流；墓碑原地类策略只清理缓存并
+        递增墓碑防护，不触碰激活世代指针，从而保证同包健康批次持续可召回。
+        """
         before_state = self.catalog.get_state()
         prev_fp = derive_cache_fingerprint(
             before_state.active_generation_id,
@@ -109,7 +156,7 @@ class EpochSwitcherService:
             before_state.policy_digest,
         )
         if (
-            plan.strategy == RollbackStrategy.ROLLBACK_TO_CLEAN_GENERATION
+            plan.strategy in _ROLLBACK_SWITCH_STRATEGIES
             and plan.recommended_generation_id
             and plan.recommended_generation_id != before_state.active_generation_id
         ):
@@ -126,9 +173,10 @@ class EpochSwitcherService:
             after_state.tombstone_digest,
             after_state.policy_digest,
         )
+        effective_mode = "TOMBSTONE_IN_PLACE"
         return EpochSwitchReceipt(
             switched=False,
-            mode="TOMBSTONE_IN_PLACE",
+            mode=effective_mode,
             previous_generation_id=before_state.active_generation_id,
             active_generation_id=after_state.active_generation_id,
             lock_version=after_state.lock_version,

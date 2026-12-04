@@ -44,8 +44,8 @@
 | `GET /routes` | 列出已注册 API 路由 | `routes` |
 | `GET /api/generations` | 查询所有世代与当前激活状态 | `active_generation_id`, `lock_version`, `generations` |
 | `POST /api/commit` | 解析批次、构建增量段并提交新世代 | 请求：`records`, `expected_lock_version`, `auto_activate`, `query_time`；响应：`generation_id`, `lock_version`, `overlaps`, `rejected_count` |
-| `POST /api/revoke` | 写入紧急撤单墓碑并评估影响与回滚目标 | 请求：`lot_ids`, `reason`, `severity`, `auto_rollback`；响应：`tombstones`, `impact`, `rollback_plan`, `switch_receipt` |
-| `POST /api/rollback` | 手动切换或回滚至指定目标世代 | 请求：`target_generation_id`, `reason`；响应：`previous_generation_id`, `active_generation_id`, `invalidated_cache_entries` |
+| `POST /api/revoke` | 写入紧急撤单墓碑并评估影响与回滚目标 | 请求：`lot_ids`, `reason`, `severity`, `auto_rollback`；响应：`tombstones`, `impact`, `rollback_plan`, `switch_receipt`。`rollback_plan` 含 `ancestor_chain_generation_ids`、`qualified_candidates`、`co_package_healthy_lot_ids`、`excluded_side_branch_generation_ids`、`decision_basis` 与 `option_costs` |
+| `POST /api/rollback` | 手动切换或回滚至指定目标世代（`ROLLBACK` 模式强制祖先链校验，旁支返回 400） | 请求：`target_generation_id`, `reason`；响应：`previous_generation_id`, `active_generation_id`, `invalidated_cache_entries` |
 | `POST /api/search` | 在当前激活世代上执行单条多路检索 | 请求：`query`, `top_k`, `query_time`, `preferred_vector`, `min_purity`, `relevant_lot_ids`；响应：`empty_state_code`, `cache_hit`, `hits`, `metrics` |
 | `POST /api/search/batch` | 执行批查询不变性多条检索 | 请求：`queries`；响应：`results`, `generation_id` |
 | `GET /api/journal` | 查询全链路审计台账与五维一致性证明 | `entries`, `consistency_proof` |
@@ -57,3 +57,11 @@
 - `EMPTY_EXPIRED_WINDOW`：存在词项候选命中，但全部不在半开有效期 `[valid_from, valid_until)` 内。
 - `EMPTY_NO_MATCH`：词项与属性条件无任何候选，返回空列表与安全指标 `0.0`。
 - 评测指标（`precision_at_k`、`recall_at_k`、`ndcg_at_k`、`mrr`）在分母为 0 时统一返回 `0.0` 并附带 `undefined_reason`，绝不出现 `ZeroDivisionError` 或 `NaN`。
+
+## 5. 紧急撤单回滚安全约束（TRAP-55 ~ TRAP-59）
+
+1. **祖先链唯一来源（TRAP-55/56）**：回滚目标世代必须位于当前激活世代的 `parent_generation_id` 祖先链（含自身）上。历史世代图中的旁支世代即使快照干净，也只能进入 `excluded_side_branch_generation_ids`，不得成为回滚目标；`/api/rollback` 在 `ROLLBACK` 模式对违反者返回 400（`RollbackAncestryError`）。
+2. **同包健康批次不断供（TRAP-57）**：与任一被召回批次共享同一增量段 `segment_id`、自身未撤单且当前在线的批次为同包健康批次（`co_package_healthy_lot_ids`）。合格回滚目标（`qualified_candidates`）除不含撤单批次外，还必须保留全部同包健康批次可召回，避免整包回退抹掉健康批次索引数据。
+3. **无合格目标的代价决策（TRAP-58）**：祖先链上不存在合格目标时，系统不盲目回滚，而是用 `RecoveryCostWeights` 对「墓碑原地屏蔽」与「最小损失祖先回滚」两条路径计算止损代价（切换开销）与供货代价（断供批次数），取总代价最小者，策略分别为 `NO_QUALIFIED_ANCESTOR_TOMBSTONE` 或 `NO_QUALIFIED_ANCESTOR_ROLLBACK`，并在 `decision_basis` 标注 `STOP_LOSS_SPEED` / `SUPPLY_CONTINUITY`。
+4. **缓存指纹隔离（TRAP-54）**：缓存键由 `(generation_id, tombstone_digest, policy_digest, query_signature)` 派生；撤单写入墓碑或世代切换后，不匹配新指纹的旧缓存条目在同一 SQLite 事务内被清除，旧查询缓存不得命中。
+5. **台账与线上对账（TRAP-59）**：`ConsistencyProof` 由五维扩展为七维，在原 `active_generation_digest`、`tombstone_digest`、`cache_hygiene`、`journal_hash_chain`、`lock_version_monotonicity` 之外，新增 `online_journal_reconciliation`（线上指针/锁版本与台账末条切换事件对账）与 `rollback_ancestry_chain`（激活世代祖先链完整、不断裂不成环）。任一维失败即 `consistent=false`。

@@ -66,7 +66,7 @@ class ConsistencyCheckItem:
 
 @dataclass(frozen=True)
 class ConsistencyProof:
-    """索引世代、墓碑、缓存、锁版本与链式台账五维一致性核对证明。"""
+    """索引世代、墓碑、缓存、锁版本、链式台账及线上对账/祖先链的七维一致性核对证明。"""
 
     consistent: bool
     active_generation_id: str | None

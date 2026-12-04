@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from .contracts import (
+    DEFAULT_RECOVERY_COST_WEIGHTS,
     RecallImpactReport,
+    RecoveryCostWeights,
+    RecoveryDecisionBasis,
+    RecoveryOptionCost,
     RevocationExecutionResult,
     RevocationTombstone,
     RollbackStrategy,
@@ -12,8 +16,12 @@ from .contracts import (
 from .service import RecallRevokerService
 
 __all__ = [
+    "DEFAULT_RECOVERY_COST_WEIGHTS",
     "RecallImpactReport",
     "RecallRevokerService",
+    "RecoveryCostWeights",
+    "RecoveryDecisionBasis",
+    "RecoveryOptionCost",
     "RevocationExecutionResult",
     "RevocationTombstone",
     "RollbackStrategy",

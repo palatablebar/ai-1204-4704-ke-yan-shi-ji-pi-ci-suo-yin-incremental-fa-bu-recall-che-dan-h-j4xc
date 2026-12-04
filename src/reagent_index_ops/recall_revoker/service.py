@@ -8,6 +8,8 @@ from reagent_index_ops.core.index_catalog import IndexCatalog, utc_now_iso
 from reagent_index_ops.segment_committer.contracts import GenerationManifest
 
 from .contracts import (
+    DEFAULT_RECOVERY_COST_WEIGHTS,
+    RecoveryCostWeights,
     RevocationExecutionResult,
     RevocationTombstone,
     RollbackTargetPlan,
@@ -22,8 +24,13 @@ from .revocation_planner import (
 class RecallRevokerService:
     """提供问题试剂批次紧急撤单墓碑写入、影响扫描与回滚目标计算能力。"""
 
-    def __init__(self, catalog: IndexCatalog) -> None:
+    def __init__(
+        self,
+        catalog: IndexCatalog,
+        cost_weights: RecoveryCostWeights | None = None,
+    ) -> None:
         self.catalog = catalog
+        self.cost_weights = cost_weights or DEFAULT_RECOVERY_COST_WEIGHTS
 
     def _load_all_generations_full(self) -> list[dict[str, Any]]:
         summaries = self.catalog.list_generations()
@@ -31,6 +38,7 @@ class RecallRevokerService:
         for item in summaries:
             full = self.catalog.get_generation(item["generation_id"])
             if full is not None:
+                full["segment"] = self.catalog.get_segment_payload(full["segment_id"])
                 result.append(full)
         return result
 
@@ -95,6 +103,7 @@ class RecallRevokerService:
             generations=generations,
             active_generation_id=state.active_generation_id,
             all_active_tombstone_lots=all_tombstone_lots,
+            cost_weights=self.cost_weights,
         )
 
         return RevocationExecutionResult(
@@ -117,6 +126,7 @@ class RecallRevokerService:
             generations=generations,
             active_generation_id=state.active_generation_id,
             all_active_tombstone_lots=tombstone_set,
+            cost_weights=self.cost_weights,
         )
 
     def list_tombstones(self) -> tuple[RevocationTombstone, ...]:

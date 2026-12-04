@@ -174,10 +174,11 @@ def run_demo_workflow(db_path: str | Path | None = None) -> dict[str, Any]:
 
         search_after_rollback = runtime.searcher.execute_query(probe_req)
         runtime.journal.record_search_verification(
-            search_after_rollback, note="撤单回滚后重新检索验收"
+            search_after_rollback, note="撤单回滚决策后重新检索验收"
         )
         proof = runtime.journal.verify_consistency()
 
+        recall_plan = step3_revoke["revocation"]["rollback_plan"]
         return {
             "mode": "demo",
             "baseline_commit": step1_base["commit_receipt"],
@@ -189,6 +190,9 @@ def run_demo_workflow(db_path: str | Path | None = None) -> dict[str, Any]:
                 "top_lots": [h.lot_id for h in search_before_first.hits],
             },
             "recall_and_rollback": step3_revoke,
+            "rollback_strategy": recall_plan["strategy"],
+            "active_generation_after_recall": search_after_rollback.generation_id,
+            "co_package_healthy_lot_ids": recall_plan["co_package_healthy_lot_ids"],
             "search_after_rollback": {
                 "generation_id": search_after_rollback.generation_id,
                 "cache_hit": search_after_rollback.cache_hit,

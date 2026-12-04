@@ -8,9 +8,9 @@ from pathlib import Path
 
 from reagent_index_ops.batch_ingestor import BatchIngestorService
 from reagent_index_ops.core.index_catalog import IndexCatalog, OptimisticLockError
-from reagent_index_ops.epoch_switcher import EpochSwitcherService
+from reagent_index_ops.epoch_switcher import EpochSwitcherService, RollbackAncestryError
 from reagent_index_ops.inverted_delta import InvertedDeltaService
-from reagent_index_ops.recall_revoker import RecallRevokerService
+from reagent_index_ops.recall_revoker import RecallRevokerService, RollbackStrategy
 from reagent_index_ops.segment_committer import SegmentCommitterService
 
 
@@ -139,6 +139,57 @@ class TestEpochSwitcher(unittest.TestCase):
         self.assertFalse(report.safe_for_traffic)
         with self.assertRaises(ValueError):
             self.switcher.switch_to_generation("GEN-0001")
+
+    def test_rollback_rejects_side_branch_generation_trap_56(self) -> None:
+        """TRAP-56：ROLLBACK 模式下目标不在当前生效世代祖先链（旁支）时必须拒绝切流。"""
+        # 从 GEN-0001 拉一条不激活的旁支 GEN-0003
+        branch = self.delta_builder.build_segment(
+            self.ingestor.ingest_records(
+                [_lot("LOT-BRANCH-1", "RG-BRANCH-AR", "64-17-5", "旁支乙醇")]
+            ).accepted
+        )
+        self.committer.commit_delta(
+            branch, expected_lock_version=2, base_generation_id="GEN-0001", auto_activate=False
+        )
+        self.assertEqual(self.catalog.get_state().active_generation_id, "GEN-0002")
+
+        # 常规 SWITCH 模式不施加祖先约束，可切到旁支（前向/运维切换语义）
+        forward = self.switcher.switch_to_generation("GEN-0003", mode="SWITCH")
+        self.assertTrue(forward.switched)
+        # 回到 GEN-0002 后，ROLLBACK 模式切旁支 GEN-0003 必须被祖先链硬约束拦截
+        self.switcher.switch_to_generation("GEN-0002", mode="SWITCH")
+        with self.assertRaises(RollbackAncestryError):
+            self.switcher.switch_to_generation("GEN-0003", mode="ROLLBACK")
+        # 激活世代未被失败的回滚改动
+        self.assertEqual(self.catalog.get_state().active_generation_id, "GEN-0002")
+
+    def test_rollback_to_direct_ancestor_succeeds(self) -> None:
+        """祖先链上的 GEN-0001 可正常回滚。"""
+        receipt = self.switcher.switch_to_generation("GEN-0001", mode="ROLLBACK")
+        self.assertTrue(receipt.switched)
+        self.assertEqual(receipt.active_generation_id, "GEN-0001")
+
+    def test_in_place_plan_does_not_move_active_generation(self) -> None:
+        """TRAP-57：无合格祖先时墓碑原地策略不切世代，仅作废缓存并保持同包健康批次在线。"""
+        # GEN-0003 整包含问题批次 + 同包健康批次
+        mixed = self.delta_builder.build_segment(
+            self.ingestor.ingest_records(
+                [
+                    _lot("LOT-MIX-BAD", "RG-MIX-AR", "67-64-1", "丙酮 问题件"),
+                    _lot("LOT-MIX-OK", "RG-MIX2-AR", "67-66-3", "氯仿 同包健康件"),
+                ]
+            ).accepted
+        )
+        self.committer.commit_delta(mixed, expected_lock_version=2)
+        rev = self.revoker.revoke_lots(lot_ids=["LOT-MIX-BAD"], reason="同包保护")
+        self.assertEqual(
+            rev.rollback_plan.strategy,
+            RollbackStrategy.NO_QUALIFIED_ANCESTOR_TOMBSTONE,
+        )
+        receipt = self.switcher.execute_rollback_plan(rev.rollback_plan)
+        self.assertFalse(receipt.switched)
+        self.assertEqual(receipt.mode, "TOMBSTONE_IN_PLACE")
+        self.assertEqual(receipt.active_generation_id, "GEN-0003")
 
 
 if __name__ == "__main__":
